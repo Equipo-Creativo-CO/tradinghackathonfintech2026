@@ -67,6 +67,9 @@ CALIBRATION_POINTS = [
     (0.4998,  0.4275244814),   # estrategia09 - Cross-pair round trip
     (0.6255,  0.4032096502),   # estrategia10 - Multi-swing 9 round trips
     (0.6181,  0.4032096502),   # estrategia11 - Robust 5 round trips
+    (0.5045,  0.4330000603),   # estrategia12 - Two round trips Apr7+Apr22
+    (0.4780,  0.4022461862),   # estrategia13 - Adaptive hybrid (adaptive RT1 Mar crash)
+    (0.5115,  0.4412284624),   # estrategia14 - Anchored+adaptive RT1 + improved exit
 ]
 
 
