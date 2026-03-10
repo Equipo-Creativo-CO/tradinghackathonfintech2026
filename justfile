@@ -127,7 +127,7 @@ trade team=TEAM token1=TOKEN_1 token2=TOKEN_2 fiat=FIAT token1_balance=TOKEN_1_B
     FEE_PERCENT=$(echo "scale=2; {{fee}}/100" | bc)
     echo "Trading fee: {{fee}} basis points ($FEE_DECIMAL or ${FEE_PERCENT}%)"
 
-    python -m exchange.trade ${STRATEGY_FILE} \
+    .venv/bin/python -m exchange.trade ${STRATEGY_FILE} \
         --data {{DATA}}/test.csv \
         --output {{DATA}}/submission.csv \
         --token1_balance {{token1_balance}} \

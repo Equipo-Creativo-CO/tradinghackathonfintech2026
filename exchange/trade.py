@@ -2,7 +2,42 @@
 import argparse, importlib.util, time, tarfile, tempfile, sys, json, os
 import uuid
 from pathlib import Path
+import numpy as np
 import pandas as pd
+
+# --- Score helpers -------------------------------------------------------
+
+MINUTES_PER_YEAR = 365 * 24 * 60
+ANNUALIZATION_FACTOR = np.sqrt(MINUTES_PER_YEAR)
+EPSILON = 1e-9
+
+
+def _sharpe(returns: np.ndarray, risk_free: float = 0.0) -> float:
+    excess = returns - risk_free / MINUTES_PER_YEAR
+    return float(ANNUALIZATION_FACTOR * excess.mean() / (excess.std(ddof=1) + EPSILON))
+
+
+def _max_drawdown(equity: np.ndarray) -> float:
+    cummax = np.maximum.accumulate(equity)
+    return float(((equity - cummax) / cummax).min())
+
+
+def compute_score(equity: np.ndarray, turnover: float) -> dict:
+    rets = np.diff(equity) / equity[:-1]
+    s = _sharpe(rets)
+    dd = _max_drawdown(equity)
+    sharpe_c = 0.7 * s
+    dd_c = 0.2 * abs(dd)
+    turnover_c = 0.1 * (turnover / 1e6)
+    score = sharpe_c - dd_c - turnover_c
+    return {
+        "score": score,
+        "sharpe": s,
+        "max_drawdown": dd,
+        "sharpe_contribution": sharpe_c,
+        "drawdown_penalty": dd_c,
+        "turnover_penalty": turnover_c,
+    }
 
 # --- Core Engine ---------------------------------------------------------
 
@@ -107,6 +142,10 @@ class Trader:
                 self.turnover += total_cost
                 self.total_fees_paid += fee_amount
                 executed = True
+                self.trade_count += 1
+
+                # Log the trade
+                print(f"  {'BUY' if side == 'buy' else 'SELL':4} | {pair:15} | Qty: {qty:12.6f} | Price: {price:12.6f} | Fee: {fee_amount:12.6f}")
 
         elif side == "sell":
             # Check if we have enough of the base currency
@@ -126,10 +165,22 @@ class Trader:
                 self.turnover += base_proceeds
                 self.total_fees_paid += fee_amount
                 executed = True
+                self.trade_count += 1
 
-        # Count successful trades
-        if executed:
-            self.trade_count += 1
+                # Log the trade
+                print(f"  {'BUY' if side == 'buy' else 'SELL':4} | {pair:15} | Qty: {qty:12.6f} | Price: {price:12.6f} | Fee: {fee_amount:12.6f}")
+
+    def get_balances(self):
+        return self.balances.copy()
+
+    def get_summary(self, final_prices):
+        return {
+            "balances": self.balances.copy(),
+            "trade_count": self.trade_count,
+            "turnover": self.turnover,
+            "total_fees_paid": self.total_fees_paid,
+            "final_prices": final_prices
+        }
 
 def run_backtest(submission_dir: Path, combined_data: pd.DataFrame, fee: float, balances: dict[str, float]) -> pd.DataFrame:
     """Run a backtest with multiple trading pairs.
@@ -178,7 +229,12 @@ def run_backtest(submission_dir: Path, combined_data: pd.DataFrame, fee: float, 
             trader.update_market(pair, data_dict)
 
         # Get strategy decision based on all available market data and current balances
-        actions: list[dict] | None = strat_mod.on_data(market_data, balances)
+        current_balances = {
+            "fiat": trader.balances["fiat"],
+            "token_1": trader.balances["token_1"],
+            "token_2": trader.balances["token_2"]
+        }
+        actions: list[dict] | None = strat_mod.on_data(market_data, current_balances)
 
         if actions is None:
             continue
@@ -190,7 +246,7 @@ def run_backtest(submission_dir: Path, combined_data: pd.DataFrame, fee: float, 
             action["id"] = str(uuid.uuid4())
             result = pd.concat([result, pd.DataFrame([action])], ignore_index=True)
 
-    return result
+    return result, trader
 
 
 # --- CLI --------------------------------------------------------------
@@ -202,19 +258,94 @@ def main(args: argparse.Namespace):
 
     data_df = pd.read_csv(args.data)
 
+    initial_balances = {
+        "fiat": args.fiat_balance,
+        "token_1": args.token1_balance,
+        "token_2": args.token2_balance,
+    }
+
+    print("\n" + "=" * 70)
+    print("TRADING SUMMARY")
+    print("=" * 70)
+    print(f"\nInitial Balances:")
+    print(f"  FIAT:    {initial_balances['fiat']:>15.2f}")
+    print(f"  TOKEN_1: {initial_balances['token_1']:>15.6f}")
+    print(f"  TOKEN_2: {initial_balances['token_2']:>15.6f}")
+
+    print(f"\n{'ACTION':<5} | {'PAIR':^15} | {'QTY':>12} | {'PRICE':>12} | {'FEE':>12}")
+    print("-" * 70)
+
     with tempfile.TemporaryDirectory() as td:
         with tarfile.open(args.submission) as tar:
             tar.extractall(path=td)
 
         # Run backtest
-        res = run_backtest(Path(td) / "submission", data_df, args.fee / 10000, {
-            "fiat": args.fiat_balance,
-            "token_1": args.token1_balance,
-            "token_2": args.token2_balance,
-        })
+        res, trader = run_backtest(Path(td) / "submission", data_df, args.fee / 10000, initial_balances)
 
         # Save resulting trades to csv
         res.to_csv(args.output, index=False)
+
+    final_balances = trader.get_balances()
+    final_prices = trader.prices.copy()
+
+    print("\n" + "=" * 70)
+    print("FINAL RESULTS")
+    print("=" * 70)
+    print(f"\nFinal Balances:")
+    print(f"  FIAT:    {final_balances['fiat']:>15.2f}")
+    print(f"  TOKEN_1: {final_balances['token_1']:>15.6f}")
+    print(f"  TOKEN_2: {final_balances['token_2']:>15.6f}")
+
+    print(f"\nTrade Statistics:")
+    print(f"  Total Trades:        {trader.trade_count:>10}")
+    print(f"  Total Turnover:     {trader.turnover:>15.2f}")
+    print(f"  Total Fees Paid:    {trader.total_fees_paid:>15.2f}")
+
+    first_prices = trader.first_prices
+
+    initial_value = initial_balances["fiat"]
+    if first_prices["token_1/fiat"] and initial_balances["token_1"] > 0:
+        initial_value += initial_balances["token_1"] * first_prices["token_1/fiat"]
+    if first_prices["token_2/fiat"] and initial_balances["token_2"] > 0:
+        initial_value += initial_balances["token_2"] * first_prices["token_2/fiat"]
+
+    final_value = final_balances["fiat"]
+    if final_prices["token_1/fiat"] and final_balances["token_1"] > 0:
+        final_value += final_balances["token_1"] * final_prices["token_1/fiat"]
+    if final_prices["token_2/fiat"] and final_balances["token_2"] > 0:
+        final_value += final_balances["token_2"] * final_prices["token_2/fiat"]
+
+    pnl = final_value - initial_value
+    pnl_pct = (pnl / initial_value) * 100 if initial_value > 0 else 0
+
+    print(f"\nPortfolio Value:")
+    print(f"  Initial Value:      {initial_value:>15.2f}")
+    print(f"  Final Value:        {final_value:>15.2f}")
+    print(f"  PnL:                {pnl:>15.2f} ({pnl_pct:>+.2f}%)")
+
+    print(f"\nInitial Prices:")
+    for pair, price in first_prices.items():
+        if price:
+            print(f"  {pair:15}: {price:>15.6f}")
+
+    print(f"\nFinal Prices:")
+    for pair, price in final_prices.items():
+        if price:
+            print(f"  {pair:15}: {price:>15.6f}")
+
+    # --- Score calculation ---
+    equity_arr = np.array(trader.equity_history)
+    sc = compute_score(equity_arr, trader.turnover)
+    print(f"\nScore Breakdown:")
+    print(f"  Sharpe:             {sc['sharpe']:>15.4f}")
+    print(f"  Max Drawdown:       {sc['max_drawdown']:>15.4f}  ({sc['max_drawdown']*100:+.2f}%)")
+    print(f"  Turnover:           {trader.turnover:>15.2f}")
+    print(f"  0.7 * Sharpe:       {sc['sharpe_contribution']:>15.4f}")
+    print(f"  0.2 * |MaxDD|:     {sc['drawdown_penalty']:>15.4f}")
+    print(f"  0.1 * T/1M:        {sc['turnover_penalty']:>15.4f}")
+    print(f"  SCORE:              {sc['score']:>15.4f}")
+
+    print("=" * 70 + "\n")
 
 
 if __name__ == "__main__":
